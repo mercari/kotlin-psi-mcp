@@ -3,11 +3,23 @@ package com.mercari.psi.mcp.tools
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.vcs.FilePath
+import com.intellij.openapi.vcs.ProjectLevelVcsManager
 import com.intellij.openapi.vcs.changes.Change
+import com.intellij.openapi.vcs.changes.VcsDirtyScopeManager
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.vcsUtil.VcsUtil
 
 class MoveToChangelistTool : Tool {
     private val gson = Gson()
     private val logger = Logger.getInstance(MoveToChangelistTool::class.java)
+
+    /** A requested path: its VirtualFile if it exists on disk, otherwise its FilePath (e.g. a tracked deletion). */
+    private data class Resolved(val path: String, val file: VirtualFile?, val missing: FilePath?)
+
+    private fun missingFilePath(project: Project, path: String): FilePath =
+        VcsUtil.getFilePath(resolveProjectPath(project, path).replace('\\', '/'), false)
 
     private data class Response(
         val success: Boolean,
@@ -19,7 +31,8 @@ class MoveToChangelistTool : Tool {
     override fun getDescription(): String =
         "Move files into an IDE changelist. Files must already have uncommitted changes; unversioned files are only " +
         "handled when 'add_unversioned' is true (they are added to VCS tracking). Paths are project-relative or absolute. " +
-        "Files that are unchanged or missing are reported in 'skipped' rather than failing the call."
+        "Tracked deletions (files no longer on disk) can be moved too. Files that are unchanged, missing without a " +
+        "tracked change, or that fail to be added to VCS are reported in 'skipped' rather than failing the call."
 
     override fun getInputSchema(): Map<String, Any> = mapOf(
         "type" to "object",
@@ -49,40 +62,71 @@ class MoveToChangelistTool : Tool {
                 val addUnversioned = arguments.boolArg("add_unversioned")
                 val changes = LinkedHashMap<Change, String>()
                 val skipped = LinkedHashMap<String, String>()
-                val toAdd = mutableListOf<com.intellij.openapi.vfs.VirtualFile>()
-                val dirtyScopes = com.intellij.openapi.vcs.changes.VcsDirtyScopeManager.getInstance(project)
-                val resolved = paths.map { it to findVirtualFile(project, it) }
-                // The IDE may not have noticed new/edited files yet; mark them dirty and wait for the update.
-                resolved.forEach { (_, vf) -> vf?.let { dirtyScopes.fileDirty(it) } }
-                awaitChangeListUpdate(clm)
-                for ((path, vf) in resolved) {
-                    if (vf == null) { skipped[path] = "file not found"; continue }
+                val toAdd = LinkedHashMap<VirtualFile, String>()
+                val dirtyScopes = VcsDirtyScopeManager.getInstance(project)
+                // A tracked deletion has a Change but no VirtualFile, so files absent from disk are
+                // looked up by FilePath instead. New/edited files keep the VFS refresh in findVirtualFile.
+                val resolved = paths.map { path ->
+                    val vf = findVirtualFile(project, path)
+                    Resolved(path, vf, if (vf == null) missingFilePath(project, path) else null)
+                }
+                // The IDE may not have noticed new/edited/deleted files yet; mark them dirty and wait for the update.
+                resolved.forEach { r ->
+                    r.file?.let { dirtyScopes.fileDirty(it) } ?: r.missing?.let { dirtyScopes.fileDirty(it) }
+                }
+                if (!awaitChangeListUpdate(clm)) return@withChangelistManager changelistUpdateTimeoutError()
+                for (r in resolved) {
+                    val vf = r.file
+                    if (vf == null) {
+                        val change = r.missing?.let { clm.getChange(it) }
+                        if (change != null) changes[change] = r.path else skipped[r.path] = "file not found"
+                        continue
+                    }
                     val change = clm.getChange(vf)
                     when {
-                        change != null -> changes[change] = path
+                        change != null -> changes[change] = r.path
                         clm.isUnversioned(vf) ->
-                            if (addUnversioned) toAdd += vf else skipped[path] = "unversioned (pass add_unversioned=true)"
-                        else -> skipped[path] = "no uncommitted changes"
+                            if (addUnversioned) toAdd[vf] = r.path else skipped[r.path] = "unversioned (pass add_unversioned=true)"
+                        else -> skipped[r.path] = "no uncommitted changes"
                     }
                 }
 
                 if (changes.isNotEmpty()) clm.moveChangesTo(target, *changes.keys.toTypedArray())
-                val added = mutableListOf<com.intellij.openapi.vfs.VirtualFile>()
+                val moved = changes.values.toMutableList()
                 if (toAdd.isNotEmpty()) {
-                    val vcsManager = com.intellij.openapi.vcs.ProjectLevelVcsManager.getInstance(project)
-                    for (vf in toAdd) {
+                    val vcsManager = ProjectLevelVcsManager.getInstance(project)
+                    val added = LinkedHashMap<VirtualFile, String>()
+                    for ((vf, path) in toAdd) {
                         val env = vcsManager.getVcsFor(vf)?.checkinEnvironment
-                        if (env == null) { skipped[relativeToProject(project, vf.path)] = "no VCS for file"; continue }
-                        env.scheduleUnversionedFilesForAddition(listOf(vf))
-                        com.intellij.openapi.vcs.changes.VcsDirtyScopeManager.getInstance(project).fileDirty(vf)
-                        added += vf
+                        if (env == null) { skipped[path] = "no VCS for file"; continue }
+                        // Failures such as a locked Git index come back as returned errors, not exceptions.
+                        val errors = env.scheduleUnversionedFilesForAddition(listOf(vf)).orEmpty()
+                        if (errors.isNotEmpty()) {
+                            skipped[path] = "could not add to VCS: " + errors.joinToString("; ") { it.message.orEmpty() }
+                            continue
+                        }
+                        dirtyScopes.fileDirty(vf)
+                        added[vf] = path
                     }
-                    awaitChangeListUpdate(clm)
-                    val newChanges = added.mapNotNull { clm.getChange(it) }
-                    if (newChanges.isNotEmpty()) clm.moveChangesTo(target, *newChanges.toTypedArray())
+                    if (added.isNotEmpty()) {
+                        if (!awaitChangeListUpdate(clm)) {
+                            return@withChangelistManager changelistError(
+                                "Timed out after ${CHANGELIST_UPDATE_TIMEOUT_SECONDS}s waiting for the IDE to refresh " +
+                                    "VCS status. Added to VCS but not moved: ${added.values.joinToString()}. " +
+                                    "Already moved: ${moved.joinToString().ifEmpty { "none" }}. Retry to move them."
+                            )
+                        }
+                        val newChanges = ArrayList<Change>()
+                        for ((vf, path) in added) {
+                            val change = clm.getChange(vf)
+                            if (change == null) { skipped[path] = "added to VCS but no change found"; continue }
+                            newChanges += change
+                            moved += path
+                        }
+                        if (newChanges.isNotEmpty()) clm.moveChangesTo(target, *newChanges.toTypedArray())
+                    }
                 }
 
-                val moved = changes.values.toList() + added.map { relativeToProject(project, it.path) }
                 gson.toJson(Response(true, name, moved, skipped))
             }
         } catch (e: Exception) {

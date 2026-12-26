@@ -13,12 +13,27 @@ import java.io.File
 
 private val changelistGson = Gson()
 
-/** Blocks (bounded) until the ChangeListManager has processed pending dirty scopes. Never call on the EDT. */
-internal fun awaitChangeListUpdate(clm: ChangeListManager, timeoutSeconds: Long = 10) {
+internal const val CHANGELIST_UPDATE_TIMEOUT_SECONDS = 10L
+
+/**
+ * Blocks (bounded) until the ChangeListManager has processed pending dirty scopes. Never call on the EDT.
+ * Returns false if the update did not finish within [timeoutSeconds]; the manager's state is then stale
+ * and callers must not act on it.
+ */
+internal fun awaitChangeListUpdate(
+    clm: ChangeListManager,
+    timeoutSeconds: Long = CHANGELIST_UPDATE_TIMEOUT_SECONDS
+): Boolean {
     val latch = java.util.concurrent.CountDownLatch(1)
     clm.invokeAfterUpdate(false) { latch.countDown() }
-    latch.await(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+    return latch.await(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
 }
+
+/** The error returned when [awaitChangeListUpdate] times out. */
+internal fun changelistUpdateTimeoutError(): String = changelistError(
+    "Timed out after ${CHANGELIST_UPDATE_TIMEOUT_SECONDS}s waiting for the IDE to refresh VCS status; " +
+        "changelist state may be stale. Retry once the IDE has finished updating."
+)
 
 /** `{"success":false,"error":...}` — the uniform failure shape (see ARCHITECTURE.md). */
 internal fun changelistError(message: String): String =
@@ -46,7 +61,9 @@ internal inline fun withChangelistManager(
     project!!
     val clm = ChangeListManager.getInstance(project)
     // Refresh VFS-visible state so the lists reflect what is on disk. Must not run on the EDT.
-    if (!ApplicationManager.getApplication().isDispatchThread) awaitChangeListUpdate(clm)
+    if (!ApplicationManager.getApplication().isDispatchThread && !awaitChangeListUpdate(clm)) {
+        return changelistUpdateTimeoutError()
+    }
     return block(project, clm)
 }
 
