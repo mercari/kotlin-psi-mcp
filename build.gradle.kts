@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
+import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
 plugins {
@@ -32,6 +33,8 @@ dependencies {
     implementation("org.eclipse.jetty:jetty-servlet:11.0.20")
 
     testImplementation("junit:junit:4.13.2")
+    // The IntelliJ test framework's JUnit 4 runner needs opentest4j at runtime.
+    testImplementation("org.opentest4j:opentest4j:1.3.0")
 
     // IntelliJ Platform Gradle Plugin 2.x: the platform + bundled plugins are
     // declared as dependencies (replacing the old `intellij {}` block).
@@ -39,6 +42,12 @@ dependencies {
         intellijIdeaCommunity("2025.1")
         bundledPlugin("org.jetbrains.kotlin")          // provides K2 Analysis API
         bundledPlugin("org.jetbrains.plugins.gradle")  // provides GradleConstants
+
+        // Platform tests (src/test) run the changelist tools in a headless IDE
+        // against a real Git repository, so they need the test framework and the
+        // bundled Git plugin. Test-only: the plugin itself does not depend on Git.
+        testFramework(TestFrameworkType.Platform)
+        testBundledPlugin("Git4Idea")
     }
 }
 

@@ -39,12 +39,19 @@ Plugins ▸ Install Plugin from Disk*; for a quicker dev loop use `./gradlew run
 
 ## Development & Testing
 
-Run the unit tests (JUnit) — e.g. the HTTP transport's request-guard security
-tests in `src/test`:
+Run the tests in `src/test` — the HTTP transport's request-guard security tests
+(plain JUnit) and the changelist tool tests (`ChangelistToolsTest`, IntelliJ
+platform tests that start a headless IDE and run every changelist tool against a
+real Git repository, so `git` must be on the `PATH`):
 
 ```bash
 ./gradlew test
 ```
+
+The `instrumentCode` step needs a JDK with the standard macOS layout. If it fails
+with "…/Contents/Home/Packages does not exist" (seen with Microsoft's OpenJDK),
+build with a JetBrains Runtime or another JDK 21 instead. Do not skip
+`instrumentCode`: the tests then run against a stale plugin jar.
 
 Run the plugin in a sandbox IDE with a real project to exercise the PSI tools:
 

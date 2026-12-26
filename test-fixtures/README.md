@@ -564,4 +564,13 @@ Smoke test with curl against `/api/tools/<name>`; restore state afterwards.
 | 6 | `delete-changelist {"name":"Screen A v2"}` | refused: active list |
 | 7 | re-activate the original list, repeat step 6 | refused: holds files, pass `move_to` |
 | 8 | `delete-changelist {"name":"Screen A v2","move_to":"<original>"}` | `success:true`, files moved back |
-| 9 | create an untracked file, `move-to-changelist {..., "add_unversioned":true}` | file listed in `moved` and staged; without the flag it is `skipped` |
+| 9 | create an untracked file, `move-to-changelist {..., "add_unversioned":true}` | file listed in `moved` and staged; without the flag it is `skipped` ("unversioned") |
+| 10 | edit a file from a shell, then `list-changelists` straight away | the file is listed in the active changelist |
+| 11 | delete a tracked file from disk, `move-to-changelist` it | file in `moved`; status `DELETED` in the target list |
+| 12 | `touch .git/index.lock`, then step 9 with a new file | file in `skipped` ("could not add to VCS: …"), not in `moved`; remove the lock afterwards |
+| 13 | edit a file from a shell, then `set-active-changelist` another list | the edit stays in the previously active list |
+
+Read-only changelists and changelists turned off (Git staging area, or the
+`vcs.disable.changelists` registry key) cannot be set up over HTTP; the
+platform tests in `src/test/kotlin/com/mercari/psi/mcp/tools/ChangelistToolsTest.kt`
+cover them, along with everything above. Run those with `./gradlew test`.

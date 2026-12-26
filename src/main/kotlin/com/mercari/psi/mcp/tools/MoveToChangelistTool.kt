@@ -18,6 +18,12 @@ class MoveToChangelistTool : Tool {
     /** A requested path: its VirtualFile if it exists on disk, otherwise its FilePath (e.g. a tracked deletion). */
     private data class Resolved(val path: String, val file: VirtualFile?, val missing: FilePath?)
 
+    private companion object {
+        /** How long to wait for the VCS to classify a file that looks neither changed nor unversioned. */
+        val UNTRACKED_SETTLE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        const val UNTRACKED_POLL_MILLIS = 250L
+    }
+
     private fun missingFilePath(project: Project, path: String): FilePath =
         VcsUtil.getFilePath(resolveProjectPath(project, path).replace('\\', '/'), false)
 
@@ -75,6 +81,17 @@ class MoveToChangelistTool : Tool {
                     r.file?.let { dirtyScopes.fileDirty(it) } ?: r.missing?.let { dirtyScopes.fileDirty(it) }
                 }
                 if (!awaitChangeListUpdate(clm)) return@withChangelistManager changelistUpdateTimeoutError()
+                // Git learns about brand-new files from its untracked-files list, which refreshes on its own
+                // schedule (about a second in practice), so a just-created file can look neither changed nor
+                // unversioned. Recheck such files for a bounded time before calling them unchanged.
+                var unknown = resolved.mapNotNull { it.file }.filter { clm.getChange(it) == null && !clm.isUnversioned(it) }
+                val settleDeadline = System.nanoTime() + UNTRACKED_SETTLE_NANOS
+                while (unknown.isNotEmpty() && System.nanoTime() < settleDeadline) {
+                    Thread.sleep(UNTRACKED_POLL_MILLIS)
+                    unknown.forEach { dirtyScopes.fileDirty(it) }
+                    if (!awaitChangeListUpdate(clm)) return@withChangelistManager changelistUpdateTimeoutError()
+                    unknown = unknown.filter { clm.getChange(it) == null && !clm.isUnversioned(it) }
+                }
                 for (r in resolved) {
                     val vf = r.file
                     if (vf == null) {

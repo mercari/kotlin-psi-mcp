@@ -23,7 +23,7 @@ class SetActiveChangelistTool : Tool {
     override fun execute(arguments: JsonObject): String {
         return try {
             val name = arguments.stringArg("name") ?: return changelistError("Missing 'name'")
-            withChangelistManager { _, clm ->
+            withChangelistManager(fullRefresh = true) { _, clm ->
                 val list = clm.findChangeList(name)
                     ?: return@withChangelistManager changelistError("Changelist '$name' not found")
                 val previous = clm.defaultChangeList.name

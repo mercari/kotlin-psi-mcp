@@ -27,7 +27,7 @@ class ListChangelistsTool : Tool {
     )
 
     override fun execute(arguments: JsonObject): String = try {
-        withChangelistManager { project, clm ->
+        withChangelistManager(fullRefresh = true) { project, clm ->
             val includeFiles = arguments.boolArg("include_files", true)
             val unversioned = if (arguments.boolArg("include_unversioned")) {
                 clm.unversionedFilesPaths.map { relativeToProject(project, it.path) }.sorted()

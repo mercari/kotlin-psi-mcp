@@ -30,6 +30,13 @@ class DeleteChangelistTool : Tool {
             withChangelistManager { _, clm ->
                 val list = clm.findChangeList(name)
                     ?: return@withChangelistManager changelistError("Changelist '$name' not found")
+                // The IDE's own Delete action refuses read-only lists (another plugin owns them);
+                // removeChangeList does not enforce that, so check before moving or removing anything.
+                if (list.isReadOnly) {
+                    return@withChangelistManager changelistError(
+                        "'$name' is read-only (another plugin manages it) and cannot be deleted"
+                    )
+                }
                 if (list.isDefault) {
                     return@withChangelistManager changelistError(
                         "'$name' is the active changelist; activate another one with set-active-changelist first"
